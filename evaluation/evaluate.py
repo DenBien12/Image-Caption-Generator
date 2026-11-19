@@ -1,0 +1,176 @@
+import csv
+import json
+from pathlib import Path
+from time import perf_counter
+
+import torch
+from nltk.corpus import wordnet
+from nltk.translate.bleu_score import corpus_bleu
+from nltk.translate.meteor_score import meteor_score
+from PIL import Image
+from pycocoevalcap.cider.cider import Cider
+from rouge_score import rouge_scorer
+from torchvision.models import ResNet18_Weights
+from tqdm import tqdm
+
+from data_processing.flickr8k import load_flickr8k
+from data_processing.vocabulary import Vocabulary, tokenize
+from models.cnn_encoder import CNNEncoder
+from models.lstm_decoder import LSTMDecoder
+
+
+def synchronize(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+@torch.inference_mode()
+def generate_caption(image_path, transform, encoder, decoder, vocab, device):
+    with Image.open(image_path) as image:
+        image_tensor = transform(image.convert("RGB")).unsqueeze(0).to(device)
+
+    features = encoder(image_tensor)
+    token_ids = decoder.generate(features, vocab.start_id, vocab.end_id)
+    return vocab.decode(token_ids[0].cpu().tolist())
+
+
+def calculate_metrics(references, predictions):
+    # Preserve words missing from the model vocabulary in human references.
+    reference_tokens = [[tokenize(caption) for caption in refs] for refs in references]
+    prediction_tokens = [tokenize(caption) for caption in predictions]
+    metrics = {}
+
+    for n in range(1, 5):
+        weights = tuple([1.0 / n] * n)
+        metrics[f"BLEU-{n}"] = corpus_bleu(
+            reference_tokens, prediction_tokens, weights=weights
+        )
+
+    meteor_scores = [
+        meteor_score(refs, prediction)
+        for refs, prediction in zip(reference_tokens, prediction_tokens)
+    ]
+    metrics["METEOR"] = sum(meteor_scores) / len(meteor_scores)
+
+    # Take the best reference's ROUGE-L F1 for each image, then average.
+    scorer = rouge_scorer.RougeScorer(["rougeL"], use_stemmer=True)
+    rouge_scores = [
+        max(scorer.score(ref, prediction)["rougeL"].fmeasure for ref in refs)
+        for refs, prediction in zip(references, predictions)
+    ]
+    metrics["ROUGE-L"] = sum(rouge_scores) / len(rouge_scores)
+
+    # Compute CIDEr over the whole test set to estimate document frequencies.
+    cider_references = {
+        index: [" ".join(tokens) for tokens in refs]
+        for index, refs in enumerate(reference_tokens)
+    }
+    cider_predictions = {
+        index: [" ".join(tokens)]
+        for index, tokens in enumerate(prediction_tokens)
+    }
+    cider_score, _ = Cider().compute_score(cider_references, cider_predictions)
+    metrics["CIDEr"] = float(cider_score)
+    return metrics
+
+
+def main():
+    # Check this before spending time generating all test captions.
+    wordnet.ensure_loaded()
+
+    root = Path(__file__).resolve().parents[1]
+    checkpoint_path = root / "artifacts" / "checkpoints" / "cnn_lstm_best.pt"
+    results_dir = root / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu":
+        torch.set_num_threads(min(4, torch.get_num_threads()))
+
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    vocab = Vocabulary(checkpoint["word_to_id"])
+    weights = ResNet18_Weights[checkpoint["encoder_weights"]]
+    transform = weights.transforms()
+
+    encoder = CNNEncoder(weights=weights).to(device).eval()
+    decoder = LSTMDecoder(
+        len(vocab), vocab.pad_id, feature_size=encoder.feature_size
+    ).to(device)
+    decoder.load_state_dict(checkpoint["decoder_state_dict"])
+    decoder.eval()
+
+    dataset = load_flickr8k(root / "data")
+    test_rows = dataset.loc[dataset["split"] == "test"]
+    references_by_image = test_rows.groupby("image", sort=True)["caption"].apply(list)
+    if references_by_image.empty:
+        raise ValueError("No test images were found in the saved split assignments.")
+
+    image_dir = root / "data" / "raw" / "Images"
+    image_names = references_by_image.index.tolist()
+    references = references_by_image.tolist()
+
+    # Exclude model loading and one warm-up prediction from measured latency.
+    generate_caption(
+        image_dir / image_names[0], transform, encoder, decoder, vocab, device
+    )
+    synchronize(device)
+
+    predictions = []
+    inference_times = []
+    print(f"Device: {device} | Test images: {len(image_names)}", flush=True)
+
+    predictions_path = results_dir / "generated_captions.csv"
+    with predictions_path.open("w", newline="", encoding="utf-8") as output:
+        writer = csv.writer(output)
+        writer.writerow(["image", "prediction", "references", "inference_seconds"])
+
+        for image_name, refs in tqdm(
+            zip(image_names, references), total=len(image_names), desc="Evaluating"
+        ):
+            synchronize(device)
+            started = perf_counter()
+            prediction = generate_caption(
+                image_dir / image_name, transform, encoder, decoder, vocab, device
+            )
+            synchronize(device)
+            elapsed = perf_counter() - started
+
+            predictions.append(prediction)
+            inference_times.append(elapsed)
+            writer.writerow([
+                image_name, prediction, json.dumps(refs, ensure_ascii=False), elapsed
+            ])
+
+    metrics = calculate_metrics(references, predictions)
+    metrics["average_inference_seconds"] = sum(inference_times) / len(inference_times)
+
+    result = {
+        "model": "CNN-LSTM",
+        "checkpoint": str(checkpoint_path.relative_to(root)),
+        "checkpoint_epoch": checkpoint["epoch"],
+        "best_validation_loss": checkpoint["validation_loss"],
+        "test_images": len(image_names),
+        "device": str(device),
+        "device_name": (
+            torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
+        ),
+        "cpu_threads": torch.get_num_threads(),
+        "max_generated_tokens": 30,
+        **metrics,
+    }
+
+    metrics_path = results_dir / "metrics.csv"
+    with metrics_path.open("w", newline="", encoding="utf-8") as output:
+        writer = csv.DictWriter(output, fieldnames=list(result))
+        writer.writeheader()
+        writer.writerow(result)
+
+    for name, value in metrics.items():
+        print(f"{name}: {value:.4f}")
+
+    print(f"\nPredictions saved to {predictions_path}")
+    print(f"Metrics saved to {metrics_path}")
+
+
+if __name__ == "__main__":
+    main()

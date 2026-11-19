@@ -1,0 +1,50 @@
+from pathlib import Path
+from time import perf_counter
+
+import torch
+from PIL import Image, ImageOps
+from torchvision.models import ResNet18_Weights
+
+from data_processing.vocabulary import Vocabulary
+from models.cnn_encoder import CNNEncoder
+from models.lstm_decoder import LSTMDecoder
+
+
+class CaptionGenerator:
+    """Load the CNN–LSTM once and reuse it for uploaded images."""
+
+    def __init__(self, checkpoint_path: str | Path | None = None):
+        root = Path(__file__).resolve().parents[1]
+        checkpoint_path = checkpoint_path or root / "artifacts/checkpoints/cnn_lstm_best.pt"
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if self.device.type == "cpu":
+            torch.set_num_threads(min(4, torch.get_num_threads()))
+
+        self.vocab = Vocabulary(checkpoint["word_to_id"])
+        weights = ResNet18_Weights[checkpoint["encoder_weights"]]
+        self.transform = weights.transforms()
+        self.encoder = CNNEncoder(weights=weights).to(self.device).eval()
+        self.decoder = LSTMDecoder(len(self.vocab), self.vocab.pad_id,
+                                   feature_size=self.encoder.feature_size).to(self.device)
+        self.decoder.load_state_dict(checkpoint["decoder_state_dict"])
+        self.decoder.eval()
+
+        # Initialize model kernels before measuring an uploaded image.
+        self.caption(Image.new("RGB", (224, 224)))
+
+    def synchronize(self):
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
+    @torch.inference_mode()
+    def caption(self, image: Image.Image) -> tuple[str, float]:
+        self.synchronize()
+        started = perf_counter()
+        image = ImageOps.exif_transpose(image).convert("RGB")
+        tensor = self.transform(image).unsqueeze(0).to(self.device)
+        features = self.encoder(tensor)
+        tokens = self.decoder.generate(features, self.vocab.start_id, self.vocab.end_id)
+        caption = self.vocab.decode(tokens[0].cpu().tolist())
+        self.synchronize()
+        return caption, perf_counter() - started

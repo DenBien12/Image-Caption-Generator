@@ -1,0 +1,145 @@
+import argparse
+import csv
+from functools import partial
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.utils.data import DataLoader
+from torchvision.models import ResNet18_Weights
+
+from data_processing.dataset import Flickr8kDataset, collate_captions
+from data_processing.flickr8k import load_flickr8k
+from data_processing.vocabulary import Vocabulary
+from models.cnn_encoder import CNNEncoder
+from models.lstm_decoder import LSTMDecoder
+
+
+def select_rows(captions, split, image_limit):
+    rows = captions.loc[captions["split"] == split]
+    image_names = rows["image"].drop_duplicates()
+
+    if image_limit:
+        image_names = image_names.sample(n=min(image_limit, len(image_names)), random_state=42)
+
+    return rows.loc[rows["image"].isin(image_names)]
+
+
+def run_epoch(encoder, decoder, loader, criterion, pad_id, device, optimizer=None):
+    is_training = optimizer is not None
+    decoder.train(is_training)
+    total_loss = 0.0
+    total_tokens = 0
+
+    with torch.set_grad_enabled(is_training):
+        for images, captions in loader:
+            features = encoder(images.to(device))
+            captions = captions.to(device)
+            inputs, targets = captions[:, :-1], captions[:, 1:]
+
+            logits = decoder(features, inputs)
+            loss_sum = criterion(logits.flatten(0, 1), targets.reshape(-1))
+            token_count = targets.ne(pad_id).sum().item()
+
+            if is_training:
+                optimizer.zero_grad()
+                (loss_sum / token_count).backward()
+                optimizer.step()
+
+            total_loss += loss_sum.item()
+            total_tokens += token_count
+
+    return total_loss / total_tokens
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Train and validate the Flickr8k CNN–LSTM.")
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--train-images", type=int, default=256, help="Use 0 for the full split.")
+    parser.add_argument("--val-images", type=int, default=64, help="Use 0 for the full split.")
+    args = parser.parse_args()
+
+    if args.epochs < 1 or args.batch_size < 1:
+        parser.error("--epochs and --batch-size must be at least 1")
+    if args.train_images < 0 or args.val_images < 0:
+        parser.error("Image limits must be 0 or greater")
+
+    torch.manual_seed(42)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu":
+        torch.set_num_threads(min(4, torch.get_num_threads()))
+
+    root = Path(__file__).resolve().parents[1]
+    data_dir = root / "data"
+    artifacts = root / "artifacts"
+    captions = load_flickr8k(data_dir)
+    vocab = Vocabulary.load(artifacts / "vocabulary.json")
+
+    train_rows = select_rows(captions, "train", args.train_images)
+    val_rows = select_rows(captions, "validation", args.val_images)
+
+    weights = ResNet18_Weights.DEFAULT
+    transform = weights.transforms()
+    image_dir = data_dir / "raw" / "Images"
+    train_set = Flickr8kDataset(train_rows, image_dir, vocab, transform)
+    val_set = Flickr8kDataset(val_rows, image_dir, vocab, transform)
+    collate = partial(collate_captions, pad_id=vocab.pad_id)
+
+    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
+    val_loader = DataLoader(val_set, batch_size=args.batch_size, collate_fn=collate)
+
+    encoder = CNNEncoder(weights=weights).to(device).eval()
+    decoder = LSTMDecoder(len(vocab), vocab.pad_id, feature_size=encoder.feature_size).to(device)
+    optimizer = torch.optim.Adam(decoder.parameters(), lr=0.001)
+    criterion = nn.CrossEntropyLoss(ignore_index=vocab.pad_id, reduction="sum")
+
+    checkpoint_path = artifacts / "checkpoints" / "cnn_lstm_best.pt"
+    history_path = artifacts / "logs" / "cnn_lstm_history.csv"
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    best_val_loss = float("inf")
+
+    print(f"Device: {device} | Train captions: {len(train_set)} | Val captions: {len(val_set)}")
+    with history_path.open("w", newline="", encoding="utf-8") as history_file:
+        history = csv.writer(history_file)
+        history.writerow(["epoch", "train_loss", "validation_loss"])
+
+        for epoch in range(1, args.epochs + 1):
+            train_loss = run_epoch(encoder, decoder, train_loader, criterion, vocab.pad_id, device, optimizer)
+            val_loss = run_epoch(encoder, decoder, val_loader, criterion, vocab.pad_id, device)
+            history.writerow([epoch, train_loss, val_loss])
+            history_file.flush()
+            print(f"Epoch {epoch} | Train loss: {train_loss:.4f} | Val loss: {val_loss:.4f}", flush=True)
+
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                torch.save(
+                    {
+                        "epoch": epoch,
+                        "validation_loss": val_loss,
+                        "decoder_state_dict": decoder.state_dict(),
+                        "word_to_id": vocab.word_to_id,
+                        "encoder_weights": weights.name,
+                    },
+                    checkpoint_path,
+                )
+
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    decoder.load_state_dict(checkpoint["decoder_state_dict"])
+    decoder.eval()
+    print(f"\nBest validation loss: {checkpoint['validation_loss']:.4f} (epoch {checkpoint['epoch']})")
+
+    sample_rows = val_rows.drop_duplicates("image").head(4)
+    sample_set = Flickr8kDataset(sample_rows, image_dir, vocab, transform)
+    images, targets = next(iter(DataLoader(sample_set, batch_size=4, collate_fn=collate)))
+    predictions = decoder.generate(encoder(images.to(device)), vocab.start_id, vocab.end_id)
+
+    for image_name, target, prediction in zip(sample_rows["image"], targets, predictions.cpu()):
+        print(f"\nImage: {image_name}")
+        print(f"Reference:  {vocab.decode(target)}")
+        print(f"Prediction: {vocab.decode(prediction)}")
+
+
+if __name__ == "__main__":
+    main()

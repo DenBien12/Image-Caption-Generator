@@ -9,3 +9,6 @@ scikit-learn==1.8.0
 tqdm==4.67.3
 PyYAML==6.0.3
 jupyter==1.1.1
+gradio==6.32.0
+rouge-score==0.1.2
+pycocoevalcap==1.2
