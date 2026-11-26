@@ -6,8 +6,7 @@ from PIL import Image, ImageOps
 from torchvision.models import ResNet18_Weights
 
 from data_processing.vocabulary import Vocabulary
-from models.cnn_encoder import CNNEncoder
-from models.lstm_decoder import LSTMDecoder
+from models import build_models
 
 
 class CaptionGenerator:
@@ -24,9 +23,10 @@ class CaptionGenerator:
         self.vocab = Vocabulary(checkpoint["word_to_id"])
         weights = ResNet18_Weights[checkpoint["encoder_weights"]]
         self.transform = weights.transforms()
-        self.encoder = CNNEncoder(weights=weights).to(self.device).eval()
-        self.decoder = LSTMDecoder(len(self.vocab), self.vocab.pad_id,
-                                   feature_size=self.encoder.feature_size).to(self.device)
+        self.encoder, self.decoder = build_models(
+            self.vocab, weights, checkpoint.get("model_type", "cnn_lstm"))
+        self.encoder = self.encoder.to(self.device).eval()
+        self.decoder = self.decoder.to(self.device)
         self.decoder.load_state_dict(checkpoint["decoder_state_dict"])
         self.decoder.eval()
 

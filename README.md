@@ -105,3 +105,23 @@ python -m evaluation.evaluate
 ~~~
 
 For the initial dataset inspection and split-generation workflow, see notebooks/data_exploration.ipynb. Evaluation writes predictions and metrics to results/generated_captions.csv and results/metrics.csv. Later experiments can compare CNN–Attention–LSTM and BLIP using the same split and scoring settings.
+
+The CNN–Attention–LSTM model uses a frozen ResNet-18 feature grid of 49 regions, each with 512 values. Additive attention weights the regions using the decoder's previous hidden state. At each word, the 512-value context is concatenated with the 256-value word embedding and passed to an LSTMCell with 256 hidden units. The average image feature initializes its hidden and cell states. Training uses the same saved splits, vocabulary, image transforms, loss, and learning rate as the baseline.
+
+Run a small attention experiment first, then use the full split arguments for a complete run.
+
+~~~powershell
+python -m training.trainer --model cnn_attention_lstm --train-images 256 --val-images 64 --epochs 2
+python -m training.trainer --model cnn_attention_lstm --train-images 0 --val-images 0 --epochs 5
+~~~
+
+Attention checkpoints and loss history use artifacts/checkpoints/cnn_attention_lstm_best.pt and artifacts/logs/cnn_attention_lstm_history.csv. Each training command starts a fresh run and writes to those paths. The model type is stored in new checkpoints. Checkpoints created before this change load as the CNN–LSTM baseline.
+
+After selecting a trained attention checkpoint using validation results, run test evaluation and the upload interface with that checkpoint.
+
+~~~powershell
+python -m evaluation.evaluate --checkpoint artifacts/checkpoints/cnn_attention_lstm_best.pt
+python -m app.interface --checkpoint artifacts/checkpoints/cnn_attention_lstm_best.pt
+~~~
+
+Attention evaluation exports to results/cnn_attention_lstm/. The existing baseline results notebook reads the baseline files. For an attention report, use the attention history and result files when plotting and reviewing examples.

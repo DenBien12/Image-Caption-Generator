@@ -1,3 +1,4 @@
+import argparse
 import csv
 import json
 from pathlib import Path
@@ -15,8 +16,7 @@ from tqdm import tqdm
 
 from data_processing.flickr8k import load_flickr8k
 from data_processing.vocabulary import Vocabulary, tokenize
-from models.cnn_encoder import CNNEncoder
-from models.lstm_decoder import LSTMDecoder
+from models import build_models
 
 
 def synchronize(device):
@@ -75,27 +75,33 @@ def calculate_metrics(references, predictions):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Evaluate a saved caption model.")
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--output-dir", type=Path)
+    args = parser.parse_args()
     # Check this before spending time generating all test captions.
     wordnet.ensure_loaded()
 
     root = Path(__file__).resolve().parents[1]
-    checkpoint_path = root / "artifacts" / "checkpoints" / "cnn_lstm_best.pt"
-    results_dir = root / "results"
-    results_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = (args.checkpoint or root / "artifacts/checkpoints/cnn_lstm_best.pt").resolve()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
 
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    model_type = checkpoint.get("model_type", "cnn_lstm")
+    results_dir = args.output_dir or root / "results"
+    if args.output_dir is None and model_type != "cnn_lstm":
+        results_dir = results_dir / model_type
+    results_dir.mkdir(parents=True, exist_ok=True)
     vocab = Vocabulary(checkpoint["word_to_id"])
     weights = ResNet18_Weights[checkpoint["encoder_weights"]]
     transform = weights.transforms()
 
-    encoder = CNNEncoder(weights=weights).to(device).eval()
-    decoder = LSTMDecoder(
-        len(vocab), vocab.pad_id, feature_size=encoder.feature_size
-    ).to(device)
+    encoder, decoder = build_models(vocab, weights, model_type)
+    encoder = encoder.to(device).eval()
+    decoder = decoder.to(device)
     decoder.load_state_dict(checkpoint["decoder_state_dict"])
     decoder.eval()
 
@@ -145,8 +151,8 @@ def main():
     metrics["average_inference_seconds"] = sum(inference_times) / len(inference_times)
 
     result = {
-        "model": "CNN-LSTM",
-        "checkpoint": str(checkpoint_path.relative_to(root)),
+        "model": {"cnn_lstm": "CNN-LSTM", "cnn_attention_lstm": "CNN-Attention-LSTM"}[model_type],
+        "checkpoint": str(checkpoint_path),
         "checkpoint_epoch": checkpoint["epoch"],
         "best_validation_loss": checkpoint["validation_loss"],
         "test_images": len(image_names),

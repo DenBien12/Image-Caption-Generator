@@ -7,12 +7,12 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 from torchvision.models import ResNet18_Weights
+from tqdm import tqdm
 
 from data_processing.dataset import Flickr8kDataset, collate_captions
 from data_processing.flickr8k import load_flickr8k
 from data_processing.vocabulary import Vocabulary
-from models.cnn_encoder import CNNEncoder
-from models.lstm_decoder import LSTMDecoder
+from models import build_models
 
 
 def select_rows(captions, split, image_limit):
@@ -32,7 +32,7 @@ def run_epoch(encoder, decoder, loader, criterion, pad_id, device, optimizer=Non
     total_tokens = 0
 
     with torch.set_grad_enabled(is_training):
-        for images, captions in loader:
+        for images, captions in tqdm(loader, desc="Train" if is_training else "Validation"):
             features = encoder(images.to(device))
             captions = captions.to(device)
             inputs, targets = captions[:, :-1], captions[:, 1:]
@@ -58,6 +58,8 @@ def main():
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--train-images", type=int, default=256, help="Use 0 for the full split.")
     parser.add_argument("--val-images", type=int, default=64, help="Use 0 for the full split.")
+    parser.add_argument("--model", choices=["cnn_lstm", "cnn_attention_lstm"], default="cnn_lstm")
+    parser.add_argument("--output-dir", type=Path, help="Override the artifacts directory.")
     args = parser.parse_args()
 
     if args.epochs < 1 or args.batch_size < 1:
@@ -72,9 +74,9 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     data_dir = root / "data"
-    artifacts = root / "artifacts"
+    artifacts = args.output_dir or root / "artifacts"
     captions = load_flickr8k(data_dir)
-    vocab = Vocabulary.load(artifacts / "vocabulary.json")
+    vocab = Vocabulary.load(root / "artifacts/vocabulary.json")
 
     train_rows = select_rows(captions, "train", args.train_images)
     val_rows = select_rows(captions, "validation", args.val_images)
@@ -89,13 +91,14 @@ def main():
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
     val_loader = DataLoader(val_set, batch_size=args.batch_size, collate_fn=collate)
 
-    encoder = CNNEncoder(weights=weights).to(device).eval()
-    decoder = LSTMDecoder(len(vocab), vocab.pad_id, feature_size=encoder.feature_size).to(device)
+    encoder, decoder = build_models(vocab, weights, args.model)
+    encoder = encoder.to(device).eval()
+    decoder = decoder.to(device)
     optimizer = torch.optim.Adam(decoder.parameters(), lr=0.001)
     criterion = nn.CrossEntropyLoss(ignore_index=vocab.pad_id, reduction="sum")
 
-    checkpoint_path = artifacts / "checkpoints" / "cnn_lstm_best.pt"
-    history_path = artifacts / "logs" / "cnn_lstm_history.csv"
+    checkpoint_path = artifacts / "checkpoints" / f"{args.model}_best.pt"
+    history_path = artifacts / "logs" / f"{args.model}_history.csv"
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     history_path.parent.mkdir(parents=True, exist_ok=True)
     best_val_loss = float("inf")
@@ -121,6 +124,7 @@ def main():
                         "decoder_state_dict": decoder.state_dict(),
                         "word_to_id": vocab.word_to_id,
                         "encoder_weights": weights.name,
+                        "model_type": args.model,
                     },
                     checkpoint_path,
                 )

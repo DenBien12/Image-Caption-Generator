@@ -1,0 +1,2 @@
+model,checkpoint,checkpoint_epoch,best_validation_loss,test_images,device,device_name,cpu_threads,max_generated_tokens,BLEU-1,BLEU-2,BLEU-3,BLEU-4,METEOR,ROUGE-L,CIDEr,average_inference_seconds
+CNN-Attention-LSTM,Y:\Linh tinh\Image-Caption-Generator\artifacts\checkpoints\cnn_attention_lstm_best.pt,5,2.7255156722525653,810,cpu,CPU,4,30,0.567983289023927,0.36958320232589975,0.24324184427149756,0.16254693828080233,0.40733190400797825,0.4258120224213295,0.41550389831262297,0.12232629530890672
