@@ -125,3 +125,87 @@ python -m app.interface --checkpoint artifacts/checkpoints/cnn_attention_lstm_be
 ~~~
 
 Attention evaluation exports to results/cnn_attention_lstm/. The existing baseline results notebook reads the baseline files. For an attention report, use the attention history and result files when plotting and reviewing examples.
+
+For the pretrained transformer comparison, use Salesforce/blip-image-captioning-base. BLIP includes its own vision encoder, text decoder, image processor, and tokenizer. Record this as a pretrained model evaluated on Flickr8k. The comparison also reflects its external pretraining data and larger model size.
+
+Install the pinned dependencies, then run a five-image validation check.
+
+~~~powershell
+python -m pip install -r requirements.txt
+$env:HF_HOME = Join-Path (Get-Location) '.venv/huggingface-cache'
+python -m evaluation.evaluate --model blip --split validation --limit 5
+~~~
+
+The first run downloads and caches the pretrained model and processor. The validation check writes to results/blip/validation/smoke_5/. Its corpus scores are for checking execution. Use the complete test split for report metrics.
+
+~~~powershell
+python -m evaluation.evaluate --model blip
+~~~
+
+Full BLIP evaluation uses the same 810 test images, five references, tokenizer for scoring, metric implementations, one warm-up prediction, and per-image latency scope as the CNN models. It writes to results/blip/. Model decoding is greedy with up to 30 generated tokenizer tokens. The BLIP tokenizer differs from the CNN vocabulary, so this limit represents different text units. BLIP results leave checkpoint epoch and best validation loss empty because this workflow runs pretrained inference. BLIP has no locally trained loss curve to report.
+
+Compare results/metrics.csv, results/cnn_attention_lstm/metrics.csv, and results/blip/metrics.csv, then inspect predictions for the same images.
+
+## Three-model results
+
+All three evaluations use the same 810 saved test image filenames and five human reference captions per image. CNN–LSTM and CNN–Attention–LSTM use decoders trained on Flickr8k with frozen pretrained ResNet-18 features. BLIP uses externally pretrained weights throughout this evaluation.
+
+| Metric | CNN–LSTM | CNN–Attention–LSTM | Pretrained BLIP |
+|---|---:|---:|---:|
+| BLEU-1 | 0.5570 | 0.5680 | 0.5685 |
+| BLEU-2 | 0.3403 | 0.3696 | 0.4380 |
+| BLEU-3 | 0.2138 | 0.2432 | 0.3175 |
+| BLEU-4 | 0.1363 | 0.1625 | 0.2244 |
+| METEOR | 0.3626 | 0.4073 | 0.3821 |
+| ROUGE-L | 0.3955 | 0.4258 | 0.5232 |
+| CIDEr | 0.2874 | 0.4155 | 0.6040 |
+| Inference time, seconds | 0.1351 | 0.1223 | 2.5423 |
+
+BLIP scores highest on BLEU, ROUGE-L, and CIDEr. CNN–Attention–LSTM scores highest on METEOR and has the lowest measured CPU latency. BLIP takes about 21 times as long per image in these runs. CPU timing varies with system load. The model comparison also reflects different external pretraining and different tokenizers.
+
+The attention checkpoint has validation loss 2.7255 at epoch 5. BLIP inference has no locally trained loss history.
+
+![Attention training and validation loss](results/cnn_attention_lstm/loss_curves.png)
+
+Open notebooks/model_results.ipynb, select the project virtual environment, and run all cells. The comparison cells verify matching image sets and reference captions across the three prediction files. The existing 15-image sample is reused. Each figure shows all three predictions, each measured inference time, all five references, and review notes. The numeric table is also exported to results/model_comparison.csv.
+
+To revise observations, edit results/examples/comparison_review.csv and rerun the caption comparison cells. Baseline-specific notes remain in results/examples/review.csv.
+
+The current artifacts/logs/cnn_lstm_history.csv belongs to a two-epoch run and differs from the baseline metrics recorded for epoch 5. The notebook flags this mismatch and preserves the previously exported baseline figure. Restore the matching baseline history before regenerating that curve.
+
+<details>
+<summary>Compare all three models on the same 15 images</summary>
+
+![Three-model caption comparison 1](results/examples/comparison/example_01.png)
+
+![Three-model caption comparison 2](results/examples/comparison/example_02.png)
+
+![Three-model caption comparison 3](results/examples/comparison/example_03.png)
+
+![Three-model caption comparison 4](results/examples/comparison/example_04.png)
+
+![Three-model caption comparison 5](results/examples/comparison/example_05.png)
+
+![Three-model caption comparison 6](results/examples/comparison/example_06.png)
+
+![Three-model caption comparison 7](results/examples/comparison/example_07.png)
+
+![Three-model caption comparison 8](results/examples/comparison/example_08.png)
+
+![Three-model caption comparison 9](results/examples/comparison/example_09.png)
+
+![Three-model caption comparison 10](results/examples/comparison/example_10.png)
+
+![Three-model caption comparison 11](results/examples/comparison/example_11.png)
+
+![Three-model caption comparison 12](results/examples/comparison/example_12.png)
+
+![Three-model caption comparison 13](results/examples/comparison/example_13.png)
+
+![Three-model caption comparison 14](results/examples/comparison/example_14.png)
+
+![Three-model caption comparison 15](results/examples/comparison/example_15.png)
+
+</details>
+
+From these reviewed images, attention corrects some activities and relationships, including skiing and the two dogs playing in snow. It continues to invent scene details and objects. BLIP often produces a shorter description that captures a main subject or action, while omitting details such as a ball, necklace, or interaction. It also makes errors, including interpreting playground equipment as a swing and generating the malformed word frck. The selected examples are qualitative evidence and do not give failure frequencies across the test set. Use validation data when deciding further model changes.

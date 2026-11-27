@@ -1,0 +1,2 @@
+model,checkpoint,pretrained_revision,checkpoint_epoch,best_validation_loss,evaluation_split,evaluated_images,test_images,device,device_name,cpu_threads,max_generated_tokens,BLEU-1,BLEU-2,BLEU-3,BLEU-4,METEOR,ROUGE-L,CIDEr,average_inference_seconds
+BLIP pretrained,Salesforce/blip-image-captioning-base,,,,test,810,810,cpu,CPU,4,30,0.5685354758692268,0.4380242560502238,0.3175344177177801,0.22439106305707376,0.38210815828728306,0.5231684283591657,0.6040401459776383,2.542250859264261

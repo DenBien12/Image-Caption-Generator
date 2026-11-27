@@ -1,6 +1,7 @@
 import argparse
 import csv
 import json
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 
@@ -32,6 +33,11 @@ def generate_caption(image_path, transform, encoder, decoder, vocab, device):
     features = encoder(image_tensor)
     token_ids = decoder.generate(features, vocab.start_id, vocab.end_id)
     return vocab.decode(token_ids[0].cpu().tolist())
+
+
+def generate_blip_caption(image_path, captioner):
+    with Image.open(image_path) as image:
+        return captioner.caption(image)
 
 
 def calculate_metrics(references, predictions):
@@ -78,7 +84,14 @@ def main():
     parser = argparse.ArgumentParser(description="Evaluate a saved caption model.")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--model", choices=["checkpoint", "blip"], default="checkpoint")
+    parser.add_argument("--split", choices=["validation", "test"], default="test")
+    parser.add_argument("--limit", type=int, help="Evaluate a small subset for a wiring check.")
     args = parser.parse_args()
+    if args.model == "blip" and args.checkpoint is not None:
+        parser.error("--checkpoint is for the locally trained CNN models")
+    if args.limit is not None and args.limit < 2:
+        parser.error("--limit must be at least 2 for corpus-level CIDEr")
     # Check this before spending time generating all test captions.
     wordnet.ensure_loaded()
 
@@ -89,41 +102,67 @@ def main():
     if device.type == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
 
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    model_type = checkpoint.get("model_type", "cnn_lstm")
+    if args.model == "blip":
+        from models.blip_model import BLIPCaptioner
+
+        captioner = BLIPCaptioner(device)
+        model_type = "blip"
+        predict = partial(generate_blip_caption, captioner=captioner)
+        model_metadata = {
+            "model": "BLIP pretrained",
+            "checkpoint": captioner.model_id,
+            "pretrained_revision": captioner.revision,
+            "checkpoint_epoch": "",
+            "best_validation_loss": "",
+        }
+    else:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        model_type = checkpoint.get("model_type", "cnn_lstm")
+        vocab = Vocabulary(checkpoint["word_to_id"])
+        weights = ResNet18_Weights[checkpoint["encoder_weights"]]
+        transform = weights.transforms()
+        encoder, decoder = build_models(vocab, weights, model_type)
+        encoder = encoder.to(device).eval()
+        decoder = decoder.to(device)
+        decoder.load_state_dict(checkpoint["decoder_state_dict"])
+        decoder.eval()
+        predict = partial(generate_caption, transform=transform, encoder=encoder,
+                          decoder=decoder, vocab=vocab, device=device)
+        model_metadata = {
+            "model": {"cnn_lstm": "CNN-LSTM", "cnn_attention_lstm": "CNN-Attention-LSTM"}[model_type],
+            "checkpoint": str(checkpoint_path),
+            "checkpoint_epoch": checkpoint["epoch"],
+            "best_validation_loss": checkpoint["validation_loss"],
+        }
+
     results_dir = args.output_dir or root / "results"
     if args.output_dir is None and model_type != "cnn_lstm":
         results_dir = results_dir / model_type
+    if args.output_dir is None and args.split != "test":
+        results_dir = results_dir / args.split
+    if args.output_dir is None and args.limit is not None:
+        results_dir = results_dir / f"smoke_{args.limit}"
     results_dir.mkdir(parents=True, exist_ok=True)
-    vocab = Vocabulary(checkpoint["word_to_id"])
-    weights = ResNet18_Weights[checkpoint["encoder_weights"]]
-    transform = weights.transforms()
-
-    encoder, decoder = build_models(vocab, weights, model_type)
-    encoder = encoder.to(device).eval()
-    decoder = decoder.to(device)
-    decoder.load_state_dict(checkpoint["decoder_state_dict"])
-    decoder.eval()
 
     dataset = load_flickr8k(root / "data")
-    test_rows = dataset.loc[dataset["split"] == "test"]
-    references_by_image = test_rows.groupby("image", sort=True)["caption"].apply(list)
+    evaluation_rows = dataset.loc[dataset["split"] == args.split]
+    references_by_image = evaluation_rows.groupby("image", sort=True)["caption"].apply(list)
+    if args.limit is not None:
+        references_by_image = references_by_image.head(args.limit)
     if references_by_image.empty:
-        raise ValueError("No test images were found in the saved split assignments.")
+        raise ValueError(f"No {args.split} images were found in the saved split assignments.")
 
     image_dir = root / "data" / "raw" / "Images"
     image_names = references_by_image.index.tolist()
     references = references_by_image.tolist()
 
     # Exclude model loading and one warm-up prediction from measured latency.
-    generate_caption(
-        image_dir / image_names[0], transform, encoder, decoder, vocab, device
-    )
+    predict(image_dir / image_names[0])
     synchronize(device)
 
     predictions = []
     inference_times = []
-    print(f"Device: {device} | Test images: {len(image_names)}", flush=True)
+    print(f"Device: {device} | Split: {args.split} | Images: {len(image_names)}", flush=True)
 
     predictions_path = results_dir / "generated_captions.csv"
     with predictions_path.open("w", newline="", encoding="utf-8") as output:
@@ -135,9 +174,7 @@ def main():
         ):
             synchronize(device)
             started = perf_counter()
-            prediction = generate_caption(
-                image_dir / image_name, transform, encoder, decoder, vocab, device
-            )
+            prediction = predict(image_dir / image_name)
             synchronize(device)
             elapsed = perf_counter() - started
 
@@ -151,11 +188,10 @@ def main():
     metrics["average_inference_seconds"] = sum(inference_times) / len(inference_times)
 
     result = {
-        "model": {"cnn_lstm": "CNN-LSTM", "cnn_attention_lstm": "CNN-Attention-LSTM"}[model_type],
-        "checkpoint": str(checkpoint_path),
-        "checkpoint_epoch": checkpoint["epoch"],
-        "best_validation_loss": checkpoint["validation_loss"],
-        "test_images": len(image_names),
+        **model_metadata,
+        "evaluation_split": args.split,
+        "evaluated_images": len(image_names),
+        "test_images": len(image_names) if args.split == "test" else 0,
         "device": str(device),
         "device_name": (
             torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
