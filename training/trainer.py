@@ -27,6 +27,7 @@ def select_rows(captions, split, image_limit):
 
 def run_epoch(encoder, decoder, loader, criterion, pad_id, device, optimizer=None):
     is_training = optimizer is not None
+    encoder.train(is_training)
     decoder.train(is_training)
     total_loss = 0.0
     total_tokens = 0
@@ -60,12 +61,24 @@ def main():
     parser.add_argument("--val-images", type=int, default=64, help="Use 0 for the full split.")
     parser.add_argument("--model", choices=["cnn_lstm", "cnn_attention_lstm"], default="cnn_lstm")
     parser.add_argument("--output-dir", type=Path, help="Override the artifacts directory.")
+    parser.add_argument("--finetune-from", type=Path,
+                        help="Load a trained checkpoint and fine-tune ResNet layer4 and its decoder.")
+    parser.add_argument("--encoder-lr", type=float, default=1e-5)
+    parser.add_argument("--decoder-lr", type=float,
+                        help="Defaults to 1e-4 for fine-tuning and 1e-3 for fresh training.")
     args = parser.parse_args()
 
     if args.epochs < 1 or args.batch_size < 1:
         parser.error("--epochs and --batch-size must be at least 1")
     if args.train_images < 0 or args.val_images < 0:
         parser.error("Image limits must be 0 or greater")
+    if not 0 < args.encoder_lr < float("inf"):
+        parser.error("--encoder-lr must be positive and finite")
+    decoder_lr = args.decoder_lr
+    if decoder_lr is None:
+        decoder_lr = 1e-4 if args.finetune_from else 0.001
+    if not 0 < decoder_lr < float("inf"):
+        parser.error("--decoder-lr must be positive and finite")
 
     torch.manual_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -76,12 +89,23 @@ def main():
     data_dir = root / "data"
     artifacts = args.output_dir or root / "artifacts"
     captions = load_flickr8k(data_dir)
-    vocab = Vocabulary.load(root / "artifacts/vocabulary.json")
+    source_checkpoint = None
+    start_epoch = 0
+    weights = ResNet18_Weights.DEFAULT
+    if args.finetune_from:
+        source_checkpoint = torch.load(args.finetune_from, map_location="cpu", weights_only=True)
+        source_model = source_checkpoint.get("model_type", "cnn_lstm")
+        if source_model != args.model:
+            parser.error(f"The source checkpoint uses {source_model}. Pass --model {source_model}.")
+        vocab = Vocabulary(source_checkpoint["word_to_id"])
+        weights = ResNet18_Weights[source_checkpoint["encoder_weights"]]
+        start_epoch = source_checkpoint["epoch"]
+    else:
+        vocab = Vocabulary.load(root / "artifacts/vocabulary.json")
 
     train_rows = select_rows(captions, "train", args.train_images)
     val_rows = select_rows(captions, "validation", args.val_images)
 
-    weights = ResNet18_Weights.DEFAULT
     transform = weights.transforms()
     image_dir = data_dir / "raw" / "Images"
     train_set = Flickr8kDataset(train_rows, image_dir, vocab, transform)
@@ -91,24 +115,37 @@ def main():
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
     val_loader = DataLoader(val_set, batch_size=args.batch_size, collate_fn=collate)
 
-    encoder, decoder = build_models(vocab, weights, args.model)
+    encoder, decoder = build_models(vocab, weights, args.model,
+                                   fine_tune_layer4=args.finetune_from is not None)
+    if source_checkpoint is not None:
+        if "encoder_state_dict" in source_checkpoint:
+            encoder.load_state_dict(source_checkpoint["encoder_state_dict"])
+        decoder.load_state_dict(source_checkpoint["decoder_state_dict"])
     encoder = encoder.to(device).eval()
     decoder = decoder.to(device)
-    optimizer = torch.optim.Adam(decoder.parameters(), lr=0.001)
+    parameter_groups = [{"params": decoder.parameters(), "lr": decoder_lr}]
+    if args.finetune_from:
+        parameter_groups.append({"params": encoder.backbone.layer4.parameters(), "lr": args.encoder_lr})
+    optimizer = torch.optim.Adam(parameter_groups)
     criterion = nn.CrossEntropyLoss(ignore_index=vocab.pad_id, reduction="sum")
 
-    checkpoint_path = artifacts / "checkpoints" / f"{args.model}_best.pt"
-    history_path = artifacts / "logs" / f"{args.model}_history.csv"
+    experiment_name = args.model + ("_finetuned" if args.finetune_from else "")
+    checkpoint_path = artifacts / "checkpoints" / f"{experiment_name}_best.pt"
+    history_path = artifacts / "logs" / f"{experiment_name}_history.csv"
+    if args.finetune_from and args.finetune_from.resolve() == checkpoint_path.resolve():
+        parser.error("Choose a different --output-dir to keep the source checkpoint.")
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     history_path.parent.mkdir(parents=True, exist_ok=True)
     best_val_loss = float("inf")
 
     print(f"Device: {device} | Train captions: {len(train_set)} | Val captions: {len(val_set)}")
+    if args.finetune_from:
+        print(f"Fine-tuning layer4 from epoch {start_epoch} | Encoder LR: {args.encoder_lr} | Decoder LR: {decoder_lr}")
     with history_path.open("w", newline="", encoding="utf-8") as history_file:
         history = csv.writer(history_file)
         history.writerow(["epoch", "train_loss", "validation_loss"])
 
-        for epoch in range(1, args.epochs + 1):
+        for epoch in range(start_epoch + 1, start_epoch + args.epochs + 1):
             train_loss = run_epoch(encoder, decoder, train_loader, criterion, vocab.pad_id, device, optimizer)
             val_loss = run_epoch(encoder, decoder, val_loader, criterion, vocab.pad_id, device)
             history.writerow([epoch, train_loss, val_loss])
@@ -122,14 +159,20 @@ def main():
                         "epoch": epoch,
                         "validation_loss": val_loss,
                         "decoder_state_dict": decoder.state_dict(),
+                        "encoder_state_dict": encoder.state_dict(),
                         "word_to_id": vocab.word_to_id,
                         "encoder_weights": weights.name,
                         "model_type": args.model,
+                        "fine_tune_layer4": args.finetune_from is not None,
+                        "source_checkpoint": str(args.finetune_from.resolve()) if args.finetune_from else "",
+                        "encoder_lr": args.encoder_lr if args.finetune_from else 0.0,
+                        "decoder_lr": decoder_lr,
                     },
                     checkpoint_path,
                 )
 
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    encoder.load_state_dict(checkpoint["encoder_state_dict"])
     decoder.load_state_dict(checkpoint["decoder_state_dict"])
     decoder.eval()
     print(f"\nBest validation loss: {checkpoint['validation_loss']:.4f} (epoch {checkpoint['epoch']})")
@@ -137,7 +180,8 @@ def main():
     sample_rows = val_rows.drop_duplicates("image").head(4)
     sample_set = Flickr8kDataset(sample_rows, image_dir, vocab, transform)
     images, targets = next(iter(DataLoader(sample_set, batch_size=4, collate_fn=collate)))
-    predictions = decoder.generate(encoder(images.to(device)), vocab.start_id, vocab.end_id)
+    with torch.inference_mode():
+        predictions = decoder.generate(encoder(images.to(device)), vocab.start_id, vocab.end_id)
 
     for image_name, target, prediction in zip(sample_rows["image"], targets, predictions.cpu()):
         print(f"\nImage: {image_name}")

@@ -25,6 +25,8 @@ class CaptionGenerator:
         self.transform = weights.transforms()
         self.encoder, self.decoder = build_models(
             self.vocab, weights, checkpoint.get("model_type", "cnn_lstm"))
+        if "encoder_state_dict" in checkpoint:
+            self.encoder.load_state_dict(checkpoint["encoder_state_dict"])
         self.encoder = self.encoder.to(self.device).eval()
         self.decoder = self.decoder.to(self.device)
         self.decoder.load_state_dict(checkpoint["decoder_state_dict"])

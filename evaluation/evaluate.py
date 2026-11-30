@@ -122,6 +122,8 @@ def main():
         weights = ResNet18_Weights[checkpoint["encoder_weights"]]
         transform = weights.transforms()
         encoder, decoder = build_models(vocab, weights, model_type)
+        if "encoder_state_dict" in checkpoint:
+            encoder.load_state_dict(checkpoint["encoder_state_dict"])
         encoder = encoder.to(device).eval()
         decoder = decoder.to(device)
         decoder.load_state_dict(checkpoint["decoder_state_dict"])
@@ -129,15 +131,22 @@ def main():
         predict = partial(generate_caption, transform=transform, encoder=encoder,
                           decoder=decoder, vocab=vocab, device=device)
         model_metadata = {
-            "model": {"cnn_lstm": "CNN-LSTM", "cnn_attention_lstm": "CNN-Attention-LSTM"}[model_type],
+            "model": (
+                {"cnn_lstm": "CNN-LSTM", "cnn_attention_lstm": "CNN-Attention-LSTM"}[model_type]
+                + (" (layer4 fine-tuned)" if checkpoint.get("fine_tune_layer4", False) else "")
+            ),
             "checkpoint": str(checkpoint_path),
             "checkpoint_epoch": checkpoint["epoch"],
             "best_validation_loss": checkpoint["validation_loss"],
+            "fine_tune_layer4": checkpoint.get("fine_tune_layer4", False),
+            "source_checkpoint": checkpoint.get("source_checkpoint", ""),
         }
 
     results_dir = args.output_dir or root / "results"
     if args.output_dir is None and model_type != "cnn_lstm":
         results_dir = results_dir / model_type
+    if args.model == "checkpoint" and args.output_dir is None and checkpoint.get("fine_tune_layer4", False):
+        results_dir = root / "results" / f"{model_type}_finetuned"
     if args.output_dir is None and args.split != "test":
         results_dir = results_dir / args.split
     if args.output_dir is None and args.limit is not None:
