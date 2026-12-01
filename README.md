@@ -107,3 +107,25 @@ python -m app.interface --checkpoint artifacts/checkpoints/cnn_attention_lstm_fi
 ~~~
 
 Evaluation exports to results/cnn_attention_lstm_finetuned/. Select the checkpoint using validation results before test evaluation.
+
+## Train with Flickr30k
+
+The downloaded files are read from data/raw/flickr30k_images/results.csv and its nested flickr30k_images/ image folder.
+
+~~~powershell
+python -m data_processing.flickr30k
+python -m training.trainer --dataset flickr30k --model cnn_attention_lstm --train-images 0 --val-images 0 --epochs 20 --patience 3
+~~~
+
+Preparation recovers the malformed annotation in memory and builds a training-only vocabulary. This custom protocol keeps the existing Flickr8k validation and test photos and their five original captions. All matching image IDs are excluded from training. It yields 30,164 training images, 809 validation images, and 810 test images. This is a Flickr30k training experiment evaluated on the existing Flickr8k holdout.
+
+Training starts with a fresh decoder and frozen ResNet features. Twenty epochs is a maximum. Training stops after three epochs without a validation-loss improvement of at least 0.001, reduces the learning rate on a plateau, and saves the lowest-loss checkpoint. The vocabulary contains 11,949 tokens, so compare caption metrics across datasets rather than interpreting their validation losses as directly equivalent.
+
+The new files use Flickr30k-specific names, including artifacts/flickr30k_vocabulary.json, artifacts/checkpoints/flickr30k_cnn_attention_lstm_best.pt, and artifacts/logs/flickr30k_cnn_attention_lstm_history.csv.
+
+~~~powershell
+python -m evaluation.evaluate --checkpoint artifacts/checkpoints/flickr30k_cnn_attention_lstm_best.pt
+python -m app.interface --checkpoint artifacts/checkpoints/flickr30k_cnn_attention_lstm_best.pt
+~~~
+
+Evaluation reads the dataset name stored in the checkpoint and exports to results/flickr30k/cnn_attention_lstm/. The existing results notebook continues to show the Flickr8k experiments.

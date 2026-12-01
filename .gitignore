@@ -32,6 +32,7 @@ data/raw/*
 data/processed/*
 !data/processed/.gitkeep
 !data/processed/image_splits.csv
+!data/processed/flickr30k_image_splits.csv
 
 # Model checkpoints
 artifacts/checkpoints/*
@@ -43,6 +44,7 @@ artifacts/checkpoints/*
 # Generated training artifacts
 artifacts/training_history.csv
 artifacts/vocabulary.json
+artifacts/flickr30k_vocabulary.json
 
 # Training logs
 artifacts/logs/*

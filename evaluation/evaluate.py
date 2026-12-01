@@ -6,6 +6,7 @@ from pathlib import Path
 from time import perf_counter
 
 import torch
+import pandas as pd
 from nltk.corpus import wordnet
 from nltk.translate.bleu_score import corpus_bleu
 from nltk.translate.meteor_score import meteor_score
@@ -15,7 +16,7 @@ from rouge_score import rouge_scorer
 from torchvision.models import ResNet18_Weights
 from tqdm import tqdm
 
-from data_processing.flickr8k import load_flickr8k
+from data_processing import load_caption_data
 from data_processing.vocabulary import Vocabulary, tokenize
 from models import build_models
 
@@ -85,6 +86,8 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--model", choices=["checkpoint", "blip"], default="checkpoint")
+    parser.add_argument("--dataset", choices=["flickr8k", "flickr30k"],
+                        help="Defaults to the checkpoint's training dataset, or Flickr8k for BLIP.")
     parser.add_argument("--split", choices=["validation", "test"], default="test")
     parser.add_argument("--limit", type=int, help="Evaluate a small subset for a wiring check.")
     args = parser.parse_args()
@@ -107,6 +110,7 @@ def main():
 
         captioner = BLIPCaptioner(device)
         model_type = "blip"
+        dataset_name = args.dataset or "flickr8k"
         predict = partial(generate_blip_caption, captioner=captioner)
         model_metadata = {
             "model": "BLIP pretrained",
@@ -118,6 +122,7 @@ def main():
     else:
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         model_type = checkpoint.get("model_type", "cnn_lstm")
+        dataset_name = args.dataset or checkpoint.get("dataset", "flickr8k")
         vocab = Vocabulary(checkpoint["word_to_id"])
         weights = ResNet18_Weights[checkpoint["encoder_weights"]]
         transform = weights.transforms()
@@ -140,20 +145,23 @@ def main():
             "best_validation_loss": checkpoint["validation_loss"],
             "fine_tune_layer4": checkpoint.get("fine_tune_layer4", False),
             "source_checkpoint": checkpoint.get("source_checkpoint", ""),
+            "training_dataset": checkpoint.get("dataset", "flickr8k"),
         }
 
     results_dir = args.output_dir or root / "results"
-    if args.output_dir is None and model_type != "cnn_lstm":
-        results_dir = results_dir / model_type
-    if args.model == "checkpoint" and args.output_dir is None and checkpoint.get("fine_tune_layer4", False):
-        results_dir = root / "results" / f"{model_type}_finetuned"
+    if args.output_dir is None and dataset_name != "flickr8k":
+        results_dir = results_dir / dataset_name
+    fine_tuned = args.model == "checkpoint" and checkpoint.get("fine_tune_layer4", False)
+    experiment_name = model_type + ("_finetuned" if fine_tuned else "")
+    if args.output_dir is None and (model_type != "cnn_lstm" or fine_tuned):
+        results_dir = results_dir / experiment_name
     if args.output_dir is None and args.split != "test":
         results_dir = results_dir / args.split
     if args.output_dir is None and args.limit is not None:
         results_dir = results_dir / f"smoke_{args.limit}"
     results_dir.mkdir(parents=True, exist_ok=True)
 
-    dataset = load_flickr8k(root / "data")
+    dataset, image_dir = load_caption_data(root / "data", dataset_name)
     evaluation_rows = dataset.loc[dataset["split"] == args.split]
     references_by_image = evaluation_rows.groupby("image", sort=True)["caption"].apply(list)
     if args.limit is not None:
@@ -161,12 +169,15 @@ def main():
     if references_by_image.empty:
         raise ValueError(f"No {args.split} images were found in the saved split assignments.")
 
-    image_dir = root / "data" / "raw" / "Images"
+    if "image_path" in evaluation_rows.columns:
+        image_paths = evaluation_rows.drop_duplicates("image").set_index("image")["image_path"]
+    else:
+        image_paths = pd.Series(references_by_image.index, index=references_by_image.index)
     image_names = references_by_image.index.tolist()
     references = references_by_image.tolist()
 
     # Exclude model loading and one warm-up prediction from measured latency.
-    predict(image_dir / image_names[0])
+    predict(image_dir / image_paths[image_names[0]])
     synchronize(device)
 
     predictions = []
@@ -183,7 +194,7 @@ def main():
         ):
             synchronize(device)
             started = perf_counter()
-            prediction = predict(image_dir / image_name)
+            prediction = predict(image_dir / image_paths[image_name])
             synchronize(device)
             elapsed = perf_counter() - started
 
@@ -198,6 +209,8 @@ def main():
 
     result = {
         **model_metadata,
+        "dataset": dataset_name,
+        "split_protocol": "flickr8k_holdout",
         "evaluation_split": args.split,
         "evaluated_images": len(image_names),
         "test_images": len(image_names) if args.split == "test" else 0,

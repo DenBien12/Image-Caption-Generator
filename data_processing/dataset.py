@@ -23,7 +23,8 @@ class Flickr8kDataset(Dataset):
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         row = self.captions.iloc[index]
-        with Image.open(self.image_dir / row["image"]) as image:
+        image_path = self.image_dir / row.get("image_path", row["image"])
+        with Image.open(image_path) as image:
             image_tensor = self.transform(image.convert("RGB"))
 
         caption_ids = torch.tensor(self.vocab.encode(row["caption"]), dtype=torch.long)

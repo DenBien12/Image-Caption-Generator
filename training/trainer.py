@@ -10,7 +10,7 @@ from torchvision.models import ResNet18_Weights
 from tqdm import tqdm
 
 from data_processing.dataset import Flickr8kDataset, collate_captions
-from data_processing.flickr8k import load_flickr8k
+from data_processing import load_caption_data
 from data_processing.vocabulary import Vocabulary
 from models import build_models
 
@@ -54,8 +54,9 @@ def run_epoch(encoder, decoder, loader, criterion, pad_id, device, optimizer=Non
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train and validate the Flickr8k CNN–LSTM.")
-    parser.add_argument("--epochs", type=int, default=2)
+    parser = argparse.ArgumentParser(description="Train and validate a Flickr caption model.")
+    parser.add_argument("--dataset", choices=["flickr8k", "flickr30k"], default="flickr8k")
+    parser.add_argument("--epochs", type=int, help="Maximum epochs. Defaults to 2 for Flickr8k and 20 for Flickr30k.")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--train-images", type=int, default=256, help="Use 0 for the full split.")
     parser.add_argument("--val-images", type=int, default=64, help="Use 0 for the full split.")
@@ -66,12 +67,22 @@ def main():
     parser.add_argument("--encoder-lr", type=float, default=1e-5)
     parser.add_argument("--decoder-lr", type=float,
                         help="Defaults to 1e-4 for fine-tuning and 1e-3 for fresh training.")
+    parser.add_argument("--patience", type=int,
+                        help="Early stopping patience. Defaults to 0 (disabled) for Flickr8k, 3 for Flickr30k.")
+    parser.add_argument("--min-delta", type=float, default=0.001,
+                        help="Minimum validation loss improvement to reset early stopping.")
     args = parser.parse_args()
+    if args.epochs is None:
+        args.epochs = 20 if args.dataset == "flickr30k" else 2
+    if args.patience is None:
+        args.patience = 3 if args.dataset == "flickr30k" else 0
 
     if args.epochs < 1 or args.batch_size < 1:
         parser.error("--epochs and --batch-size must be at least 1")
     if args.train_images < 0 or args.val_images < 0:
         parser.error("Image limits must be 0 or greater")
+    if args.patience < 0 or not 0 <= args.min_delta < float("inf"):
+        parser.error("--patience and --min-delta must be non-negative and finite")
     if not 0 < args.encoder_lr < float("inf"):
         parser.error("--encoder-lr must be positive and finite")
     decoder_lr = args.decoder_lr
@@ -88,7 +99,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     data_dir = root / "data"
     artifacts = args.output_dir or root / "artifacts"
-    captions = load_flickr8k(data_dir)
+    captions, image_dir = load_caption_data(data_dir, args.dataset)
     source_checkpoint = None
     start_epoch = 0
     weights = ResNet18_Weights.DEFAULT
@@ -101,13 +112,13 @@ def main():
         weights = ResNet18_Weights[source_checkpoint["encoder_weights"]]
         start_epoch = source_checkpoint["epoch"]
     else:
-        vocab = Vocabulary.load(root / "artifacts/vocabulary.json")
+        vocab_name = "flickr30k_vocabulary.json" if args.dataset == "flickr30k" else "vocabulary.json"
+        vocab = Vocabulary.load(root / "artifacts" / vocab_name)
 
     train_rows = select_rows(captions, "train", args.train_images)
     val_rows = select_rows(captions, "validation", args.val_images)
 
     transform = weights.transforms()
-    image_dir = data_dir / "raw" / "Images"
     train_set = Flickr8kDataset(train_rows, image_dir, vocab, transform)
     val_set = Flickr8kDataset(val_rows, image_dir, vocab, transform)
     collate = partial(collate_captions, pad_id=vocab.pad_id)
@@ -127,9 +138,14 @@ def main():
     if args.finetune_from:
         parameter_groups.append({"params": encoder.backbone.layer4.parameters(), "lr": args.encoder_lr})
     optimizer = torch.optim.Adam(parameter_groups)
+    scheduler = None
+    if args.patience:
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=1)
     criterion = nn.CrossEntropyLoss(ignore_index=vocab.pad_id, reduction="sum")
 
     experiment_name = args.model + ("_finetuned" if args.finetune_from else "")
+    if args.dataset != "flickr8k":
+        experiment_name = f"{args.dataset}_{experiment_name}"
     checkpoint_path = artifacts / "checkpoints" / f"{experiment_name}_best.pt"
     history_path = artifacts / "logs" / f"{experiment_name}_history.csv"
     if args.finetune_from and args.finetune_from.resolve() == checkpoint_path.resolve():
@@ -137,8 +153,11 @@ def main():
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     history_path.parent.mkdir(parents=True, exist_ok=True)
     best_val_loss = float("inf")
+    stopping_best = float("inf")
+    stale_epochs = 0
 
     print(f"Device: {device} | Train captions: {len(train_set)} | Val captions: {len(val_set)}")
+    print(f"Dataset: {args.dataset} | Maximum epochs: {args.epochs} | Early stopping patience: {args.patience}")
     if args.finetune_from:
         print(f"Fine-tuning layer4 from epoch {start_epoch} | Encoder LR: {args.encoder_lr} | Decoder LR: {decoder_lr}")
     with history_path.open("w", newline="", encoding="utf-8") as history_file:
@@ -151,6 +170,8 @@ def main():
             history.writerow([epoch, train_loss, val_loss])
             history_file.flush()
             print(f"Epoch {epoch} | Train loss: {train_loss:.4f} | Val loss: {val_loss:.4f}", flush=True)
+            if scheduler is not None:
+                scheduler.step(val_loss)
 
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
@@ -163,13 +184,23 @@ def main():
                         "word_to_id": vocab.word_to_id,
                         "encoder_weights": weights.name,
                         "model_type": args.model,
+                        "dataset": args.dataset,
+                        "split_protocol": "flickr8k_holdout",
                         "fine_tune_layer4": args.finetune_from is not None,
                         "source_checkpoint": str(args.finetune_from.resolve()) if args.finetune_from else "",
-                        "encoder_lr": args.encoder_lr if args.finetune_from else 0.0,
-                        "decoder_lr": decoder_lr,
+                        "encoder_lr": optimizer.param_groups[1]["lr"] if args.finetune_from else 0.0,
+                        "decoder_lr": optimizer.param_groups[0]["lr"],
                     },
                     checkpoint_path,
                 )
+            if val_loss < stopping_best - args.min_delta:
+                stopping_best = val_loss
+                stale_epochs = 0
+            else:
+                stale_epochs += 1
+            if args.patience and stale_epochs >= args.patience:
+                print(f"Early stopping after {stale_epochs} epochs without sufficient improvement.", flush=True)
+                break
 
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
     encoder.load_state_dict(checkpoint["encoder_state_dict"])
