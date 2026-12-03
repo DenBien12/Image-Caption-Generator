@@ -1,5 +1,8 @@
 import torch
 from torch import nn
+from torch.nn.utils.rnn import pad_sequence
+
+from models.decoding import beam_search, validate_decoding
 
 
 class AdditiveAttention(nn.Module):
@@ -54,7 +57,12 @@ class AttentionLSTMDecoder(nn.Module):
 
     @torch.no_grad()
     def generate(self, features: torch.Tensor, start_id: int, end_id: int,
-                 max_tokens: int = 30) -> torch.Tensor:
+                 max_tokens: int = 30, beam_width: int = 1,
+                 length_penalty: float = 0.7) -> torch.Tensor:
+        validate_decoding(beam_width, length_penalty)
+        if beam_width > 1:
+            return self.generate_beam(features, start_id, end_id, max_tokens,
+                                      beam_width, length_penalty)
         state = self.initial_state(features)
         projected_features = self.attention.feature_projection(features)
         tokens = torch.full((features.size(0),), start_id, device=features.device)
@@ -69,3 +77,23 @@ class AttentionLSTMDecoder(nn.Module):
             if finished.all():
                 break
         return torch.stack(predictions, dim=1)
+
+    def generate_beam(self, features, start_id, end_id, max_tokens, beam_width, length_penalty):
+        predictions = []
+        for image_features in features:
+            image_features = image_features.unsqueeze(0)
+            projected = self.attention.feature_projection(image_features)
+
+            def step(tokens, state):
+                count = tokens.size(0)
+                logits, next_state, _ = self.step(
+                    image_features.expand(count, -1, -1), projected.expand(count, -1, -1),
+                    self.embedding(tokens), state)
+                return logits, next_state
+
+            predictions.append(beam_search(step, self.initial_state(image_features),
+                                           start_id, end_id, max_tokens,
+                                           beam_width, length_penalty))
+        if not predictions:
+            return torch.empty((0, 1), dtype=torch.long, device=features.device)
+        return pad_sequence(predictions, batch_first=True, padding_value=end_id)

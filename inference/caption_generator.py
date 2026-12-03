@@ -7,14 +7,19 @@ from torchvision.models import ResNet18_Weights
 
 from data_processing.vocabulary import Vocabulary
 from models import build_models
+from models.decoding import validate_decoding
 
 
 class CaptionGenerator:
     """Load the CNN–LSTM once and reuse it for uploaded images."""
 
-    def __init__(self, checkpoint_path: str | Path | None = None):
+    def __init__(self, checkpoint_path: str | Path | None = None,
+                 beam_width: int = 1, length_penalty: float = 0.7):
+        validate_decoding(beam_width, length_penalty)
+        self.beam_width = beam_width
+        self.length_penalty = length_penalty
         root = Path(__file__).resolve().parents[1]
-        checkpoint_path = checkpoint_path or root / "artifacts/checkpoints/cnn_lstm_best.pt"
+        checkpoint_path = checkpoint_path or root / "artifacts/checkpoints/cnn_attention_lstm_finetuned_best.pt"
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         if self.device.type == "cpu":
@@ -46,7 +51,8 @@ class CaptionGenerator:
         image = ImageOps.exif_transpose(image).convert("RGB")
         tensor = self.transform(image).unsqueeze(0).to(self.device)
         features = self.encoder(tensor)
-        tokens = self.decoder.generate(features, self.vocab.start_id, self.vocab.end_id)
+        tokens = self.decoder.generate(features, self.vocab.start_id, self.vocab.end_id,
+                                       beam_width=self.beam_width, length_penalty=self.length_penalty)
         caption = self.vocab.decode(tokens[0].cpu().tolist())
         self.synchronize()
         return caption, perf_counter() - started

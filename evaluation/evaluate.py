@@ -19,6 +19,7 @@ from tqdm import tqdm
 from data_processing import load_caption_data
 from data_processing.vocabulary import Vocabulary, tokenize
 from models import build_models
+from models.decoding import validate_decoding
 
 
 def synchronize(device):
@@ -27,18 +28,20 @@ def synchronize(device):
 
 
 @torch.inference_mode()
-def generate_caption(image_path, transform, encoder, decoder, vocab, device):
+def generate_caption(image_path, transform, encoder, decoder, vocab, device,
+                     beam_width=1, length_penalty=0.7):
     with Image.open(image_path) as image:
         image_tensor = transform(image.convert("RGB")).unsqueeze(0).to(device)
 
     features = encoder(image_tensor)
-    token_ids = decoder.generate(features, vocab.start_id, vocab.end_id)
+    token_ids = decoder.generate(features, vocab.start_id, vocab.end_id,
+                                beam_width=beam_width, length_penalty=length_penalty)
     return vocab.decode(token_ids[0].cpu().tolist())
 
 
-def generate_blip_caption(image_path, captioner):
+def generate_blip_caption(image_path, captioner, beam_width=1, length_penalty=0.7):
     with Image.open(image_path) as image:
-        return captioner.caption(image)
+        return captioner.caption(image, beam_width=beam_width, length_penalty=length_penalty)
 
 
 def calculate_metrics(references, predictions):
@@ -90,7 +93,13 @@ def main():
                         help="Defaults to the checkpoint's training dataset, or Flickr8k for BLIP.")
     parser.add_argument("--split", choices=["validation", "test"], default="test")
     parser.add_argument("--limit", type=int, help="Evaluate a small subset for a wiring check.")
+    parser.add_argument("--beam-width", type=int, default=1)
+    parser.add_argument("--length-penalty", type=float, default=0.7)
     args = parser.parse_args()
+    try:
+        validate_decoding(args.beam_width, args.length_penalty)
+    except ValueError as error:
+        parser.error(str(error))
     if args.model == "blip" and args.checkpoint is not None:
         parser.error("--checkpoint is for the locally trained CNN models")
     if args.limit is not None and args.limit < 2:
@@ -111,7 +120,8 @@ def main():
         captioner = BLIPCaptioner(device)
         model_type = "blip"
         dataset_name = args.dataset or "flickr8k"
-        predict = partial(generate_blip_caption, captioner=captioner)
+        predict = partial(generate_blip_caption, captioner=captioner,
+                          beam_width=args.beam_width, length_penalty=args.length_penalty)
         model_metadata = {
             "model": "BLIP pretrained",
             "checkpoint": captioner.model_id,
@@ -134,7 +144,8 @@ def main():
         decoder.load_state_dict(checkpoint["decoder_state_dict"])
         decoder.eval()
         predict = partial(generate_caption, transform=transform, encoder=encoder,
-                          decoder=decoder, vocab=vocab, device=device)
+                          decoder=decoder, vocab=vocab, device=device,
+                          beam_width=args.beam_width, length_penalty=args.length_penalty)
         model_metadata = {
             "model": (
                 {"cnn_lstm": "CNN-LSTM", "cnn_attention_lstm": "CNN-Attention-LSTM"}[model_type]
@@ -155,6 +166,8 @@ def main():
     experiment_name = model_type + ("_finetuned" if fine_tuned else "")
     if args.output_dir is None and (model_type != "cnn_lstm" or fine_tuned):
         results_dir = results_dir / experiment_name
+    if args.output_dir is None and args.beam_width > 1:
+        results_dir = results_dir / f"beam_{args.beam_width}_lp_{args.length_penalty:g}"
     if args.output_dir is None and args.split != "test":
         results_dir = results_dir / args.split
     if args.output_dir is None and args.limit is not None:
@@ -220,6 +233,9 @@ def main():
         ),
         "cpu_threads": torch.get_num_threads(),
         "max_generated_tokens": 30,
+        "decoding": "greedy" if args.beam_width == 1 else "beam_search",
+        "beam_width": args.beam_width,
+        "length_penalty": args.length_penalty,
         **metrics,
     }
 

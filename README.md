@@ -129,3 +129,21 @@ python -m app.interface --checkpoint artifacts/checkpoints/flickr30k_cnn_attenti
 ~~~
 
 Evaluation reads the dataset name stored in the checkpoint and exports to results/flickr30k/cnn_attention_lstm/. The existing results notebook continues to show the Flickr8k experiments.
+
+## Compare decoding strategies
+
+The CNN decoders accept beam widths 1, 3, and 5, or another positive integer. Width 1 uses greedy decoding. Wider beams retain several candidate captions and rank them by summed log probability divided by generated length raised to the length penalty. The default penalty is 0.7; generated length includes the end token and excludes the start token. A penalty of 0 uses the summed log probability and 1 uses its per-token average.
+
+Evaluate each strategy on the same validation images using the same trained checkpoint. Run the following with widths 1, 3, and 5, then compare caption metrics and latency.
+
+~~~powershell
+python -m evaluation.evaluate --checkpoint artifacts/checkpoints/cnn_attention_lstm_finetuned_best.pt --split validation --beam-width 3 --length-penalty 0.7
+~~~
+
+Beam-search outputs use a separate beam_3_lp_0.7 folder under the selected model's results directory, followed by the validation folder. Metrics record the decoding strategy, width, and length penalty. Select settings on validation data before final test evaluation. BLIP evaluation also accepts these flags through its native generation method.
+
+~~~powershell
+python -m app.interface --beam-width 3 --length-penalty 0.7
+~~~
+
+The upload app loads the selected checkpoint once and includes decoding time in the displayed latency. Compare wider beams for both caption quality and speed.

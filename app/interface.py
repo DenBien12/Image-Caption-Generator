@@ -7,10 +7,10 @@ import gradio as gr
 from inference.caption_generator import CaptionGenerator
 
 
-def create_demo(checkpoint_path=None):
+def create_demo(checkpoint_path=None, beam_width=1, length_penalty=0.7):
     root = Path(__file__).resolve().parents[1]
     os.environ.setdefault("TORCH_HOME", str(root / ".venv/torch-cache"))
-    generator = CaptionGenerator(checkpoint_path)
+    generator = CaptionGenerator(checkpoint_path, beam_width=beam_width, length_penalty=length_penalty)
 
     def caption_image(image):
         if image is None:
@@ -33,5 +33,8 @@ def create_demo(checkpoint_path=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the image caption upload app.")
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--beam-width", type=int, default=1)
+    parser.add_argument("--length-penalty", type=float, default=0.7)
     args = parser.parse_args()
-    create_demo(args.checkpoint).launch(server_name="127.0.0.1", share=True)
+    create_demo(args.checkpoint, args.beam_width, args.length_penalty).launch(
+        server_name="127.0.0.1", share=True)
