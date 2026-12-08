@@ -1,16 +1,11 @@
-"""Prepare Flickr30k while retaining the existing Flickr8k held-out images."""
+"""Prepare Flickr30k with custom image-level 80/10/10 splits (seed 42)."""
 
 import argparse
 from pathlib import Path
 
 import pandas as pd
 
-from .flickr8k import load_flickr8k
 from .vocabulary import Vocabulary
-
-
-def image_id(filename: str) -> str:
-    return Path(filename).stem.split("_", 1)[0]
 
 
 def prepare_flickr30k(data_dir: str | Path) -> None:
@@ -44,25 +39,19 @@ def prepare_flickr30k(data_dir: str | Path) -> None:
     if missing:
         raise FileNotFoundError(f"{len(missing)} Flickr30k images are missing.")
 
-    flickr8k = load_flickr8k(data_dir)
-    existing = flickr8k[["image", "split"]].drop_duplicates()
-    existing["image_id"] = existing["image"].map(image_id)
-    if existing["image_id"].duplicated().any():
-        raise ValueError("The Flickr8k split contains duplicate image IDs.")
-    existing = existing.set_index("image_id")
-
     prepared = annotations.rename(columns={"image_name": "image", "comment": "caption"})
     prepared["image_path"] = "raw/flickr30k_images/flickr30k_images/" + prepared["image"]
-    ids = prepared["image"].map(image_id)
-    prepared["split"] = ids.map(existing["split"]).fillna("train")
-    prepared["image"] = ids.map(existing["image"]).fillna(prepared["image"])
-
-    # Keep the original held-out photos and captions for comparable evaluation.
-    train = prepared.loc[prepared["split"] == "train", ["image", "caption", "image_path", "split"]]
-    held_out = flickr8k.loc[flickr8k["split"].isin(["validation", "test"])].copy()
-    held_out["image_path"] = "raw/Images/" + held_out["image"]
-    combined = pd.concat([train, held_out], ignore_index=True)
-    splits = combined[["image", "split"]].drop_duplicates().sort_values("image")
+    # Split unique images before attaching captions to prevent leakage.
+    images = pd.Series(sorted(prepared["image"].unique())).sample(frac=1, random_state=42)
+    train_count, validation_count = int(len(images) * 0.8), int(len(images) * 0.1)
+    if min(train_count, validation_count, len(images) - train_count - validation_count) < 1:
+        raise ValueError("Not enough Flickr30k images to create three nonempty splits.")
+    splits = pd.DataFrame({"image": images.to_numpy(), "split": (
+        ["train"] * train_count + ["validation"] * validation_count
+        + ["test"] * (len(images) - train_count - validation_count)
+    )}).sort_values("image")
+    combined = prepared.merge(splits, on="image", validate="many_to_one")
+    train = combined.loc[combined["split"] == "train"]
     processed_dir = data_dir / "processed"
     processed_dir.mkdir(parents=True, exist_ok=True)
     combined[["image", "caption", "image_path"]].to_csv(
@@ -90,17 +79,12 @@ def load_flickr30k(data_dir: str | Path) -> pd.DataFrame:
     if not dataset["split"].isin(["train", "validation", "test"]).all():
         raise ValueError("Found an invalid Flickr30k split assignment.")
 
-    original = load_flickr8k(data_dir)
-    held_out = original.loc[original["split"].isin(["validation", "test"])]
-    held_out_ids = set(held_out["image"].map(image_id))
-    train_ids = set(dataset.loc[dataset["split"] == "train", "image"].map(image_id))
-    if train_ids & held_out_ids:
-        raise ValueError("Flickr30k training includes a held-out Flickr8k image.")
-    columns = ["image", "caption", "split"]
-    expected = held_out[columns].sort_values(columns).reset_index(drop=True)
-    actual = dataset.loc[dataset["split"] != "train", columns].sort_values(columns).reset_index(drop=True)
-    if not actual.equals(expected):
-        raise ValueError("The held-out images or reference captions differ from Flickr8k.")
+    if set(dataset["split"]) != {"train", "validation", "test"}:
+        raise ValueError("Expected three nonempty Flickr30k splits.")
+    if not dataset["image_path"].eq("raw/flickr30k_images/flickr30k_images/" + dataset["image"]).all():
+        raise ValueError("Old Flickr30k preparation detected. Rerun python -m data_processing.flickr30k.")
+    if not dataset.groupby("image").size().eq(5).all():
+        raise ValueError("Expected five captions per Flickr30k image.")
     return dataset
 
 

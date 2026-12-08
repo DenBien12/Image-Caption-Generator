@@ -223,7 +223,7 @@ def main():
     result = {
         **model_metadata,
         "dataset": dataset_name,
-        "split_protocol": "flickr8k_holdout",
+        "split_protocol": "flickr30k_custom_80_10_10_seed42" if dataset_name == "flickr30k" else "flickr8k_holdout",
         "evaluation_split": args.split,
         "evaluated_images": len(image_names),
         "test_images": len(image_names) if args.split == "test" else 0,

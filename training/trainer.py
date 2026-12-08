@@ -185,7 +185,7 @@ def main():
                         "encoder_weights": weights.name,
                         "model_type": args.model,
                         "dataset": args.dataset,
-                        "split_protocol": "flickr8k_holdout",
+                        "split_protocol": "flickr30k_custom_80_10_10_seed42" if args.dataset == "flickr30k" else "flickr8k_holdout",
                         "fine_tune_layer4": args.finetune_from is not None,
                         "source_checkpoint": str(args.finetune_from.resolve()) if args.finetune_from else "",
                         "encoder_lr": optimizer.param_groups[1]["lr"] if args.finetune_from else 0.0,
