@@ -27,7 +27,7 @@ async def lifespan(app: FastAPI):
     app.state.generator = CaptionGenerator(
         ROOT / "artifacts/checkpoints/cnn_attention_lstm_finetuned_best.pt",
         beam_width=5,
-        length_penalty=0.7,
+        length_penalty=0.6,
     )
     app.state.inference_lock = Lock()
     yield
